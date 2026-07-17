@@ -1,0 +1,94 @@
+#!/bin/bash
+set -u
+
+# Directory holding the Dockerfile and entrypoint.sh.
+SANDBOX_HOME="${SANDBOX_HOME:-$HOME/aisandbox}"
+IMAGE_NAME="${SANDBOX_IMAGE:-aisandbox}"
+
+# Config written by setup.sh (SANDBOX_USER, and anything else added later).
+if [ -f "$SANDBOX_HOME/aisandbox.conf" ]; then
+    # shellcheck disable=SC1090
+    . "$SANDBOX_HOME/aisandbox.conf"
+fi
+SANDBOX_USER="${SANDBOX_USER:-dev}"
+
+OS="$(uname -s)"   # Linux | Darwin
+
+# --- realpath: missing on old macOS — fall back to cd/pwd ---
+abspath() {
+    if command -v realpath >/dev/null 2>&1; then
+        realpath "$1"
+    else
+        (cd "$1" 2>/dev/null && pwd) || { echo "$1"; }
+    fi
+}
+
+# --- Build the image (aisandbox build [--no-cache]) ---
+build_image() {
+    local build_args=(--build-arg "SANDBOX_USER=$SANDBOX_USER")
+    if [ "$OS" = "Linux" ]; then
+        # On Linux the container's UID/GID must match the host's, otherwise
+        # files in the bind-mounted /workspace end up owned by someone else.
+        build_args+=(--build-arg "HOST_UID=$(id -u)" --build-arg "HOST_GID=$(id -g)")
+    fi
+    # On macOS we pass no UID/GID: virtiofs in Docker Desktop maps ownership
+    # itself, and the native GID 20 (staff) is taken by the dialout group in Ubuntu.
+    echo "🔨 Building image $IMAGE_NAME from $SANDBOX_HOME (${OS}, $(uname -m), user=$SANDBOX_USER)..."
+    docker build "${build_args[@]}" "$@" -t "$IMAGE_NAME" "$SANDBOX_HOME"
+}
+
+if [ "${1:-}" = "build" ]; then
+    shift
+    build_image "$@"
+    exit $?
+fi
+
+TARGET_DIR="${1:-$PWD}"
+TARGET_DIR=$(abspath "$TARGET_DIR")
+
+PROJECT_NAME=$(basename "$TARGET_DIR")
+CONTAINER_NAME="aisandbox-$PROJECT_NAME"
+
+# SELinux labels are only needed on Linux with SELinux enabled (Fedora).
+# On macOS getenforce is absent — this branch won't fire.
+Z=""
+Z_RO=""
+if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" != "Disabled" ]; then
+    Z=":z"
+    Z_RO=",z" # To combine with other options (e.g. ro) via comma
+fi
+
+# No image — build it ourselves (first run on a new machine).
+if ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
+    build_image || exit 1
+fi
+
+echo "🚀 AI monolith sandbox for: $PROJECT_NAME"
+echo "📂 Mounting directory: $TARGET_DIR -> /workspace"
+
+# Bind-mount entrypoint.sh from the host.
+ENTRYPOINT_MOUNT=()
+if [ -f "$SANDBOX_HOME/entrypoint.sh" ]; then
+    # Use Z_RO so it becomes :ro,z instead of :ro:z
+    ENTRYPOINT_MOUNT=(-v "$SANDBOX_HOME/entrypoint.sh:/entrypoint.sh:ro$Z_RO")
+fi
+
+if docker ps -a --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
+    echo "🔄 Attaching to the existing container (DBs and packages are in place)..."
+    docker start -ai "$CONTAINER_NAME"
+else
+    echo "✨ Creating a persistent monolith container for the project..."
+    for v in postgresql mysql ollama minio; do
+        docker volume create "ai-monolith-$v" > /dev/null
+    done
+
+    docker run -it \
+      -v "ai-monolith-postgresql:/var/lib/postgresql$Z" \
+      -v "ai-monolith-mysql:/var/lib/mysql$Z" \
+      -v "ai-monolith-ollama:/var/lib/ollama$Z" \
+      -v "ai-monolith-minio:/var/lib/minio$Z" \
+      -v "$TARGET_DIR:/workspace$Z" \
+      "${ENTRYPOINT_MOUNT[@]}" \
+      --name "$CONTAINER_NAME" \
+      "$IMAGE_NAME"
+fi
